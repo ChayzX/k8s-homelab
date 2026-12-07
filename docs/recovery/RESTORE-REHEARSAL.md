@@ -27,7 +27,7 @@ uses emptyDir only and has no production PVC mount.
 | Operations | Operations backup plus Authentik-independent recovery path | Isolated SQLite restore evidence passes, and a separate emergency-access check is recorded |
 | Minecraft | Offsite world/config/plugin archive | Server starts on the recorded version and world loads |
 | PantryBot | Retained Litestream/R2 generation | Row counts and synthetic command processing match expectations |
-| JMusicBot | Retained R2 generation | Config/token files validate and bot starts without a second writer |
+| JMusicBot | Host copy of `config.txt` plus the local-path PVC | Config/token files validate and the bot starts |
 
 ## Not yet proven
 
@@ -50,11 +50,11 @@ uses emptyDir only and has no production PVC mount.
   index 39, including at `-parallelism 1`. This is a recovery-capacity issue,
   not evidence of a bad R2 backup. Any future restore-on-start path must have
   an explicit memory budget validated against a full generation.
-- **JMusicBot R2 file restore:** an isolated copy from the R2 prefix restored
-  `serversettings.json` and `youtubetoken.txt` into a temporary sidecar
-  directory with matching ownership and recorded checksums. The temporary
-  directory was deleted after verification. This proves object retrieval, not
-  complete bot startup or writer fencing.
+- **JMusicBot R2 file restore (historical):** in 2026-09 an isolated copy from
+  the then-current R2 prefix restored `serversettings.json` and
+  `youtubetoken.txt` with matching ownership and checksums. R2 was retired for
+  JMusicBot in 2026-12; recovery now uses the host `config.txt` plus the
+  local-path PVC.
 
 - **Authentik/Postgres restore:** the recurring dump
   `authentik-20260909T044400Z.dump.gz` was copied into a temporary namespace,

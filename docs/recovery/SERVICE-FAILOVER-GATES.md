@@ -127,23 +127,11 @@ Current model: one active deployment authority per target cluster.
 
 ## JMusicBot
 
-Current model: active application capacity with one Discord voice/music owner;
-home-primary, Oracle standby/recovery.
-
-- Capacity gate: deploy an Oracle warm standby with pinned image, health
-  endpoint, portable credentials, and bounded CPU/memory/disk resources; keep
-  it disconnected from Discord voice until promotion.
-- State gate: restore the latest approved R2 generation, verify config/token
-  integrity and notifier-state requirements, and record freshness/RPO.
-- Side-effect gate: Discord voice/music activity must remain single-owner;
-  fence the home instance and verify the old instance cannot reconnect or
-  issue duplicate work before Oracle starts.
-- Egress gate: measure Oracle bandwidth, sustained audio behavior, reconnects,
-  and monthly free-tier headroom under representative load. The Oracle free
-  allowance is not assumed to cover sustained media.
-- Failure gate: perform controlled promotion, Discord duplicate-work/session
-  check, health/routing validation, RTO/RPO capture, and rollback. Preserve the
-  existing R2-backed recovery path throughout.
+Retired (2026-12): JMusicBot is no longer an active-active/failover candidate.
+It runs only on minecraftmachine as a single-site vanilla upstream Deployment,
+with state on local-path PVCs and no witness lease or R2 sync. See
+`runbooks/jmusicbot.md`. There are no Oracle capacity, state, side-effect,
+egress, or promotion gates to satisfy.
 
 ## Explicit exclusion
 
