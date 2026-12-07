@@ -4,20 +4,32 @@
 # the default-StorageClass annotation — if the default ever changes, a PVC that
 # silently binds somewhere else is a very quiet way to lose state.
 #
-# accessModes RWO is correct and sufficient: single node, and every consuming
+# accessModes RWO is correct and sufficient: single node, and the consuming
 # Deployment uses `strategy: Recreate` so the old pod fully terminates and
 # releases the volume before the replacement mounts it.
 #
 # local-path provisions with `WaitForFirstConsumer`, so these PVCs will sit in
 # Pending until their Deployment schedules a pod. That is expected, not a fault.
 #
-# `jmusicbot-config` (serversettings.json, youtubetoken.txt, etc.) was
-# removed from here 2026-09-08 -- a local-path PVC pins the pod to whichever
-# node created it, blocking cross-node scheduling. jmusicbot/
-# 40-deployment-jmusicbot.yaml now uses an emptyDir there instead, restored
-# from and synced to R2 on every start (see that file's comments). Any
-# PersistentVolume/PVC left over from the old `jmusicbot-config` claim can
-# be deleted once the new emptyDir path is verified working.
+# `jmusicbot-config` holds the bot's whole mutable state (config.txt,
+# serversettings.json, youtubetoken.txt, spotifycookie.txt, Playlists/). It is
+# the source of truth on the node; the host copy under
+# /home/chase/docker/jmusicbot is the off-cluster backup.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jmusicbot-config
+  namespace: jmusicbot
+  labels:
+    app.kubernetes.io/name: jmusicbot
+    app.kubernetes.io/part-of: homelab
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -35,3 +47,21 @@ spec:
       # Replaces /home/chase/docker/jmusicbot/release-notifier-data -> /data.
       # Contains exactly one file: last_release.json (17 bytes).
       storage: 256Mi
+---
+# yt-dlp download library (songs the bot saves). Kept separate from the tiny
+# config PVC so downloads can never fill up config/state. Sized against the
+# node's /var/lib/rancher/k3s volume (88G free when added).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jmusicbot-media
+  namespace: jmusicbot
+  labels:
+    app.kubernetes.io/name: jmusicbot
+    app.kubernetes.io/part-of: homelab
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 20Gi

@@ -8,7 +8,6 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # the workflow budget from accumulating redundant queued executions.
 for workflow in \
   "$root/.github/workflows/grafana-deploy.yml" \
-  "$root/.github/workflows/jmusicbot-deploy.yml" \
   "$root/.github/workflows/opsbot-deploy.yml" \
   "$root/.github/workflows/windows-alloy-metrics-deploy.yml"; do
   test -f "$workflow"

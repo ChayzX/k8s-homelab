@@ -1,0 +1,129 @@
+# =============================================================================
+# jmusicbot auto-update to the latest upstream release
+# =============================================================================
+# A tiny namespace-scoped CronJob polls the upstream GitHub releases API and
+# moves the Deployment to that release's immutable image tag. It is the only
+# updater; there is no Portainer, Keel, Watchtower, or custom build pipeline.
+#
+# Behaviour:
+#   - every 10 minutes (successful jobs are not retained)
+#   - reads https://api.github.com/repos/arif-banai/MusicBot/releases/latest
+#   - if the Deployment is already on that version tag, does nothing
+#   - otherwise `kubectl set image` to ghcr.io/arif-banai/musicbot:<tag> and
+#     waits for the rollout
+#
+# If GitHub is unreachable or rate-limits, the job fails and the bot simply
+# stays on its current version; the next run retries.
+# =============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jmusicbot-updater
+  namespace: jmusicbot
+  labels:
+    app.kubernetes.io/name: jmusicbot-updater
+    app.kubernetes.io/part-of: homelab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jmusicbot-updater
+  namespace: jmusicbot
+  labels:
+    app.kubernetes.io/name: jmusicbot-updater
+    app.kubernetes.io/part-of: homelab
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jmusicbot-updater
+  namespace: jmusicbot
+  labels:
+    app.kubernetes.io/name: jmusicbot-updater
+    app.kubernetes.io/part-of: homelab
+subjects:
+  - kind: ServiceAccount
+    name: jmusicbot-updater
+    namespace: jmusicbot
+roleRef:
+  kind: Role
+  name: jmusicbot-updater
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: jmusicbot-autoupdate
+  namespace: jmusicbot
+  labels:
+    app.kubernetes.io/name: jmusicbot-autoupdate
+    app.kubernetes.io/part-of: homelab
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 300
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 900
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: jmusicbot-autoupdate
+            app.kubernetes.io/part-of: homelab
+        spec:
+          restartPolicy: Never
+          serviceAccountName: jmusicbot-updater
+          automountServiceAccountToken: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+          containers:
+            - name: autoupdate
+              image: alpine/k8s:1.31.4
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: HOME
+                  value: /tmp
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  latest="$(curl -fsSL -H 'Accept: application/vnd.github+json' \
+                    https://api.github.com/repos/arif-banai/MusicBot/releases/latest \
+                    | jq -r '.tag_name')"
+                  case "$latest" in
+                    v[0-9]*) ;;
+                    *) echo "unexpected upstream tag: $latest" >&2; exit 1 ;;
+                  esac
+                  tag="${latest#v}"
+                  current="$(kubectl -n jmusicbot get deployment jmusicbot \
+                    -o jsonpath='{.spec.template.spec.containers[?(@.name=="jmusicbot")].image}')"
+                  echo "upstream=${tag} current=${current}"
+                  case "$current" in
+                    *":${tag}") echo "already up to date"; exit 0 ;;
+                  esac
+                  kubectl -n jmusicbot set image deployment/jmusicbot \
+                    "jmusicbot=ghcr.io/arif-banai/musicbot:${tag}"
+                  kubectl -n jmusicbot rollout status deployment/jmusicbot --timeout=180s
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 100m
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
