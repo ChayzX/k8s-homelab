@@ -3,9 +3,8 @@
 # pinned Minecraft version, without reinventing anything minecraft.yaml
 # already does for a safe restart.
 #
-# Sibling of scripts/auto-update.sh (jmusicbot's updater) -- same shell
-# style, same helper functions, same error-handling philosophy. Read that
-# file first if this one is confusing; it isn't repeated here.
+# Shares the shell style and error-handling philosophy of the retired
+# JMusicBot updater (`scripts/auto-update.sh`, removed 2026-12).
 #
 # ---------------------------------------------------------------------------
 # Why this script barely has to do anything clever

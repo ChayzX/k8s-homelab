@@ -33,7 +33,7 @@ GitHub issue.
 | Authentik + PostgreSQL | Stateful identity with an active-active application tier | Independent PostgreSQL authority per site with one fenced writer per epoch | Identity/session issuance; both sites serve application capacity, while database promotion and epoch fencing prevent stale writers | Active server/worker/LDAP capacity; current Home return pod is the sole writer | Active server/worker/LDAP capacity; Oracle is a fresh read-only standby with no Service endpoints | Controlled promotion, old-writer fencing, return-home failback, and final replication direction were production-verified on 2026-09-20. Credentialed provider/session parity, formal source-marked RPO/RTO, and emergency-access validation remain open; do not infer those gates from readiness or public-route checks. See homelab #198/#202. |
 | Observability (Prometheus/Loki/Grafana) | Stateful history, stateless collectors | Local PVCs plus external Grafana/monitoring paths | Alert delivery and dashboards; collectors can duplicate, alert evaluation needs dedupe | Primary collectors | Lightweight collectors/observer | Prefer redundant collection and external observation over cross-site replicated history. Bound storage and validate alert continuity. See homelab #203. |
 | CI deployment tunnel | Stateless connector with privileged API credential | Cloudflare/GitHub workflow configuration | Kubernetes deployment mutations; workflow identity must be scoped | Connector capacity | Connector capacity if independently credentialed | Run connectors in both sites only after Access route, credential, and split-brain deployment tests. See homelab #204. |
-| JMusicBot | Stateful external bot | R2-backed configuration/state mirror | Discord voice/music messages; resource-scoped witness lease and fencing; Oracle egress is constrained | Active capacity, lease-controlled writer | Active capacity, lease-controlled non-owner | Both sites run the process, but only the `jmusicbot` witness lease holder may open Discord or sync R2 state. Ownership transfer remains gated on witness provisioning, R2 freshness/config restore, duplicate-work checks, startup/health proof, and measured Oracle egress/audio behavior. |
+| JMusicBot | Single-site external bot | Local-path PVCs plus host backup | Discord voice/music messages; one process on minecraftmachine | Not applicable (single-site) | Not applicable (no Oracle standby) | Retired from this project in 2026-12: the R2 state mirror, witness lease, and Oracle standby were removed. See `runbooks/jmusicbot.md`. |
 | Minecraft | Explicitly excluded | Local world plus local/offsite archives | Minecraft server/RCON; home-primary by requirement | Primary only | No workload | Do not alter placement, storage, or writer model in this project. |
 
 ## Placement rules
@@ -48,8 +48,8 @@ GitHub issue.
   a target-specific ownership/fencing contract and an idempotency policy.
 - Background jobs are external-side-effect producers too: they require durable
   job identity, retry/reconciliation rules, and one fenced owner per job lane.
-- Oracle is not assumed to have unlimited egress; JMusicBot and other media
-  workloads remain gated by measured usage.
+- Oracle is not assumed to have unlimited egress; other media workloads remain
+  gated by measured usage.
 - Minecraft is not a fallback capacity target and must not be modified to make
   other services highly available.
 

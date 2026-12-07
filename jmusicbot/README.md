@@ -1,250 +1,194 @@
 # `jmusicbot` namespace
 
-Migrates `/home/chase/docker/jmusicbot/docker-compose.yml` (2 services) to k3s.
+Runs **JMusicBot** on the single-node k3s cluster (`minecraftmachine`, amd64)
+using the **vanilla upstream image**:
 
-| Compose service    | k8s object                              | State |
-|--------------------|-----------------------------------------|-------|
-| `jmusicbot`        | Deployment `jmusicbot`                  | `emptyDir` restored/synced through R2 at `/musicbot` |
-| `jmusicbot` (health) | Service `jmusicbot-health`            | ClusterIP :9091, in-cluster only — Uptime Kuma + probe target |
-| `release-notifier` | Deployment `jmusicbot-release-notifier` | PVC `jmusicbot-notifier-data` (256Mi) at `/data` |
+- Upstream: <https://github.com/arif-banai/MusicBot>
+- Image: `ghcr.io/arif-banai/musicbot:<release>` (currently `0.11.0`)
 
-Only the health endpoint (see "Design notes") is exposed, and only in-cluster
-via the ClusterIP Service; neither workload talks to the Kubernetes API. The
-main bot and the release notifier run only on minecraftmachine (home);
-there is no standby site and no witness lease.
+No custom image, patches, GitHub Actions pipeline, R2 sync, health sidecar, or
+active-active witness lease. The bot is single-site: `Recreate` plus a
+`nodeSelector` guarantee one pod on one host.
 
----
+| Object | Purpose | Storage |
+|---|---|---|
+| Deployment `jmusicbot` | Vanilla upstream bot | `jmusicbot-config` (1Gi) at `/musicbot`; `jmusicbot-media` (20Gi) at `/ytdlp-library` |
+| CronJob `jmusicbot-autoupdate` | Moves the image to each new upstream release | none |
+| Deployment `jmusicbot-release-notifier` | Posts upstream releases to a Discord webhook | `jmusicbot-notifier-data` (256Mi) at `/data` |
+| SA `jmusicbot-release-notifier-sa` | Notifier identity, no API access | none |
 
-## Apply order
+The bot has **no HTTP listener**, so there are no readiness/liveness probes and
+no health Service. Liveness is the process; readiness is "logged into Discord",
+which is visible in the logs and in Discord itself.
+
+## Apply order (fresh cluster)
 
 ```bash
-# 0. namespace (works in an independent cluster too)
 kubectl apply -f 00-namespace.yaml
 
-# 1. secrets (imperative, never in git) — see SECRETS.md
-#    creates: jmusicbot-config-txt, jmusicbot-notifier-secrets, jmusicbot-r2
+# The only imperative Secret is the notifier webhook — see SECRETS.md.
+kubectl -n jmusicbot create secret generic jmusicbot-notifier-secrets \
+  --from-literal=DISCORD_RELEASE_WEBHOOK_URL='https://discord.com/api/webhooks/...'
 
-# 2. identity + notifier config + optional notifier storage
 kubectl apply -f 10-serviceaccounts.yaml
 kubectl apply -f 20-configmap.yaml
 kubectl apply -f 30-pvcs.yaml
-
-# 3. workloads — notifier FIRST (per the migration plan, Phase 2)
 kubectl apply -f 50-deployment-release-notifier.yaml
 kubectl apply -f 40-deployment-jmusicbot.yaml
-kubectl apply -f 45-service-health.yaml   # health endpoint for probes + Kuma
+kubectl apply -f 60-autoupdate.yaml
 ```
 
-Or, once the secrets exist: `kubectl apply -f .` (filenames are ordered, but
-`kubectl apply -f <dir>` sorts alphabetically and applies everything in one
-pass — ordering only matters for the Secrets, which are not in this directory).
+### Seed `config.txt` once on a new/empty PVC
 
----
-
-## Manual steps — these are not optional
-
-### A. Side-load the jmusicbot image into containerd
-
-`jmusicbot-custom:yts1182` exists only in the local Docker daemon. k3s uses its
-own embedded containerd and cannot see it.
+`config.txt` (which contains the Discord bot token) lives on the
+`jmusicbot-config` PVC. The off-cluster source of truth is
+`/home/chase/docker/jmusicbot/config.txt`. On a fresh PVC the bot will not start
+until the file is present, so seed it before scaling the Deployment up:
 
 ```bash
-docker save jmusicbot-custom:yts1182 | sudo k3s ctr images import -
-sudo k3s ctr images ls | grep jmusicbot-custom     # confirm before applying
+kubectl -n jmusicbot scale deploy/jmusicbot --replicas=0
+
+kubectl -n jmusicbot apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: jmusicbot-seed
+  namespace: jmusicbot
+spec:
+  restartPolicy: Never
+  securityContext:
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+  containers:
+    - name: seed
+      image: alpine:3.20
+      command: ["sleep", "600"]
+      volumeMounts:
+        - {name: config, mountPath: /musicbot}
+  volumes:
+    - name: config
+      persistentVolumeClaim:
+        claimName: jmusicbot-config
+EOF
+
+kubectl -n jmusicbot cp /home/chase/docker/jmusicbot/config.txt \
+  jmusicbot-seed:/musicbot/config.txt
+kubectl -n jmusicbot exec jmusicbot-seed -- chmod 600 /musicbot/config.txt
+kubectl -n jmusicbot delete pod jmusicbot-seed
+kubectl -n jmusicbot scale deploy/jmusicbot --replicas=1
 ```
 
-The Deployment sets `imagePullPolicy: IfNotPresent`. **Do not change this to
-`Always`** — there is no registry copy to pull and the pod will never start.
+On an existing deployment you normally do not seed; the PVC is authoritative.
+Back it up by copying in the opposite direction, or snapshot the host copy.
 
-### B. Restore mutable state from R2
+## Configuration
 
-The main bot no longer uses the old `jmusicbot-config` PVC. Its `emptyDir` is
-seeded by the `restore-state` init container and synchronized by the `r2-sync`
-sidecar under `r2:pantry-bot-backups/jmusicbot/`. The pod is pinned to
-minecraftmachine and uses `Recreate`, so it is the only writer of that prefix;
-R2 doubles as the backup and the restore source after a rebuild.
+Everything is in `config.txt` on the PVC. The settings that matter for this
+deployment:
 
-Before rebuilding the node, verify that `jmusicbot-r2` exists and that the R2
-prefix contains a retained generation. Do not copy state files from a live pod
-or place R2 credentials in the repository.
+- **Spotify** — `spotify { enabled = true, login = false, autoUpdate = true,
+  maxTracks = 1000, askWhenUnsure = true }`. Metadata/search works without a
+  login; enable `login = true` only if you have a spare Spotify account and can
+  complete the interactive DM login once.
+- **Bilibili** — `bilibili { browserCookie = false }`.
+- **yt-dlp library** — `ytdlp { path = "/opt/tools/yt-dlp",
+  libraryFolder = "/ytdlp-library", mode = "prompt", downloadButton = true }`.
+  The init container installs the latest `yt-dlp` + Deno on every pod start;
+  songs the bot saves land on the `jmusicbot-media` PVC (20Gi).
 
-### C. Deployment authority
+> Reminder: HOCON block syntax is `spotify { ... }`, not `spotify: ...`.
 
-The active deployment authority is `.github/workflows/jmusicbot-deploy.yml`.
-It publishes the immutable multi-architecture GHCR image, applies the checked-in
-manifest through the protected CI tunnel, waits for rollout and health, and
-rolls back to the previous image when the health gate fails. The retired local
-Docker updater is historical only; do not reintroduce a second writer or a
-local image authority.
+## Automatic updates
 
-Editing `auto-update.sh` is outside this directory's scope — it is listed here
-so the cutover does not silently keep deploying to a dead Compose stack.
+`60-autoupdate.yaml` runs every 10 minutes:
 
-### D. Do not add Keel annotations to `jmusicbot`
+1. Reads `https://api.github.com/repos/arif-banai/MusicBot/releases/latest`.
+2. If the Deployment is already on that tag, exits.
+3. Otherwise `kubectl set image` to `ghcr.io/arif-banai/musicbot:<tag>` and waits
+   for the rollout.
 
-Deliberate. It has its own pipeline (see C). Keel is scoped to pantry-bot only.
+It is the only updater. There is no Portainer stack, Keel, Watchtower, or custom
+build pipeline for this workload. A failed poll (GitHub down/rate limit) leaves
+the current version running; the next run retries.
 
-### E. Health endpoint — build + deploy the `-health1` image
-
-The Deployment's probes and the `jmusicbot-health` Service target port **9091**,
-which only the health-patched image listens on. A stock
-image has no listener there and the pod would sit NotReady forever, so build the
-patched image **before** applying the manifest.
+## Verify
 
 ```bash
-# Option 1 — production path: auto-update.sh re-clones upstream MusicBot,
-# applies scripts/patches/jmusicbot-health-endpoint.patch (plus the voice-chat
-# patch), builds, imports into containerd, and `kubectl set image`s the new tag.
-# The build tree's state file lacks the "health1" marker, so one run rebuilds now:
-cd /home/chase/k8s-homelab/scripts && ./auto-update.sh
-
-# Option 2 — one-time manual build from the already-patched build tree:
-cd /home/chase/docker/jmusicbot/custom-build
-docker build -t jmusicbot-custom:v0.7.0-yts1.18.2-voicechat1-health1 .
-
-# Then (or auto-update.sh does the first two of these for you):
-docker save jmusicbot-custom:v0.7.0-yts1.18.2-voicechat1-health1 | sudo k3s ctr images import -
-kubectl -n jmusicbot apply -f 40-deployment-jmusicbot.yaml
-kubectl -n jmusicbot apply -f 45-service-health.yaml
-kubectl -n jmusicbot rollout status deployment/jmusicbot --timeout=180s
+kubectl -n jmusicbot get deploy,pod,cronjob,pvc -o wide
+kubectl -n jmusicbot logs deploy/jmusicbot -c ytdlp-tools --tail=20
+kubectl -n jmusicbot logs deploy/jmusicbot -c jmusicbot --tail=80
 ```
 
-Verify from inside the cluster:
+Expected:
+
+- pod `1/1 Running`, image matches the latest upstream release;
+- init log `yt-dlp + deno installed`;
+- bot log `yt-dlp <version> found at /opt/tools/yt-dlp (prompt mode)` and
+  `Login Successful!` / `Finished Loading!`;
+- all three PVCs `Bound`.
+
+Functional check (from inside the pod):
 
 ```bash
-kubectl -n jmusicbot run --rm -it --restart=Never curl-health --image curlimages/curl \
-  -- curl -s -o /dev/null -w '%{http_code}\n' \
-     http://jmusicbot-health.jmusicbot.svc.cluster.local:9091/health
+POD=$(kubectl -n jmusicbot get pod -l app.kubernetes.io/name=jmusicbot \
+  -o jsonpath='{.items[0].metadata.name}')
+kubectl -n jmusicbot exec "$POD" -- \
+  yt-dlp --skip-download --no-warnings --print '%(title)s' \
+  'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
 ```
 
-Expect `200` once the bot is logged in (until then it's `503`). Then point the
-Uptime Kuma "Discord Music Bot" monitor (k8s-homelab-6ba) at that URL — `200` is
-UP, `503` is still starting, connection-refused is DOWN.
+Then confirm the bot is online in Discord and can join/play. For the yt-dlp
+library, trigger a download in Discord and check
+`/musicbot/Playlists/ytdlp-library.txt` and `/ytdlp-library/`.
 
-### F. YouTube poToken fix — build + deploy the `potok` image (k8s-homelab#41)
+## Upgrade / rollback
 
-Fixes "song cuts off partway / Sign in to confirm you're not a bot" — YouTube
-started blocking lavaplayer's `TVHTML5`/`TVHTML5_SIMPLY` clients. The fix sends
-a **poToken + visitorData** on the `Web` client, the same mechanism the
-SeVile/MusicBot fork exposes via `ytpotoken`/`ytvisitordata` config keys. The
-OAuth token (`youtubetoken.txt`, in the R2-backed mutable state) is unaffected and still
-required — the poToken is an *additional* anti-bot signal.
+- **Normal**: do nothing; the CronJob follows upstream releases.
+- **Pin manually**:
+  `kubectl -n jmusicbot set image deployment/jmusicbot jmusicbot=ghcr.io/arif-banai/musicbot:<tag>`.
+- **Roll back**: `kubectl -n jmusicbot rollout undo deployment/jmusicbot`.
 
-- Patch source: `scripts/patches/jmusicbot-potoken.patch` (adds the config keys
-  to `ConfigOption`/`BotConfig` and calls `Web.setPoTokenAndVisitorData()` in
-  `AudioSource`). The patch is already applied in the `potok` image.
-- Config: `config.txt` (Secret `jmusicbot-config-txt`) needs the top-level keys
-  `ytpotoken` and `ytvisitordata`; both must be present or playback can worsen.
-  Values come from a trusted-session generator (e.g. `youtube-trusted-session-generator`).
-- Build (same path as E):
-  ```bash
-  cd /home/chase/docker/jmusicbot/custom-build
-  TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  docker build --build-arg BUILD_TIMESTAMP="$TS" -t jmusicbot-custom:potok .
-  docker save jmusicbot-custom:potok | sudo k3s ctr images import -
-  kubectl -n jmusicbot set image deployment/jmusicbot jmusicbot=docker.io/library/jmusicbot-custom:potok
-  kubectl -n jmusicbot rollout status deployment/jmusicbot --timeout=180s
-  ```
-- Verify: the pod log must contain
-  `[INFO] [AudioSource]: Applied YouTube poToken + visitorData (Web client)`.
-  A `Deprecated/unknown keys (will be ignored): [ytpotoken, ytvisitordata]`
-  warning is cosmetic (ConfigDiagnostics doesn't know the new keys, but the bot
-  reads them fine) and is harmless.
-
----
-
-## Verification
+The CronJob will move the bot forward again on its next successful poll; to hold
+a version, suspend it first:
 
 ```bash
-kubectl -n jmusicbot get pods -o wide
-kubectl -n jmusicbot logs deploy/jmusicbot --tail=50
+kubectl -n jmusicbot patch cronjob jmusicbot-autoupdate \
+  -p '{"spec":{"suspend":true}}'
 ```
 
-`Running` is not sufficient. The real check is functional:
+## Backup / recovery
 
-1. The bot appears online in Discord.
-2. Play a track and **hear audio** — the whole reason for the custom image is
-   the itag-18 playback bug, and only real playback proves it.
-3. Play an auto-generated "Topic" channel upload specifically. That is the case
-   that broke on stock v0.7.0.
-4. `kubectl -n jmusicbot delete pod -l app.kubernetes.io/name=jmusicbot`, then
-   confirm per-guild settings (DJ role, default channel) survived — that proves
-   `serversettings.json` was synchronized to and restored from R2.
+State is on two PVCs:
 
-For the notifier: `kubectl -n jmusicbot logs deploy/jmusicbot-release-notifier`
-should show a poll cycle within 15 minutes and no webhook 401/404.
+- `jmusicbot-config` — config, per-guild settings, OAuth/Spotify tokens,
+  playlists.
+- `jmusicbot-media` — downloaded library (regenerable).
 
----
+The off-cluster copies are under `/home/chase/docker/jmusicbot/` on the node.
+Node-loss recovery: recreate the namespace, PVCs, and notifier Secret, apply the
+manifests, then seed `config.txt` from the host copy (above). See
+`docs/recovery/runbooks/jmusicbot.md`.
 
-## Migration-window hazard
+## Design notes
 
-`observability-watcher` watches the Docker container named `jmusicbot`. The
-moment the Compose stack goes down, it will fire "container down" Discord alerts
-for a bot that is fine and merely relocated. Blank its `WATCH_CONTAINERS` and
-pause the matching Uptime Kuma monitors **before** starting this phase. See
-`../_bootstrap/WATCHERS-TODO.md`.
+**Why vanilla upstream.** The custom image, patch set, health endpoint, R2 sync,
+and witness lease were all maintenance surface. The upstream project publishes a
+release image on GHCR, so the smallest correct deployment is the official image
+plus a PVC and a release-tracking CronJob.
 
----
+**Why a PVC instead of the old config Secret.** JMusicBot rewrites files in
+`/musicbot` (settings, tokens, playlists). A read-only Secret mount produced
+"read-only file system" warnings and required a rollout restart for every config
+edit. A writable PVC is the upstream-supported model; the token is protected by
+node and namespace access, not by the Secret object.
 
-## Design notes / alternatives considered
+**Why the yt-dlp init container.** The upstream image (Debian 13, glibc) does
+not ship `yt-dlp`, Deno, or ffmpeg. yt-dlp needs a JavaScript runtime on PATH
+and the standalone glibc binaries are the supported path. The init container
+fetches them into an `emptyDir` and exits 0 even on failure, so a GitHub outage
+disables the library feature for that run instead of crash-looping the bot.
 
-**Why `config.txt` as a whole-file Secret.** JMusicBot reads one flat HOCON
-file with no env-var override path. Templating just the `token` line would
-require an initContainer plus `envsubst` plus a ConfigMap holding the other ~80
-settings — two sources of truth for one file, and a merge conflict every time
-the config schema changes. Mounting the whole file is simpler and the token is
-the only sensitive line anyway. See SECRETS.md for the honest limitations.
-
-**If a future JMusicBot needs to *write* `config.txt`.** The current subPath
-mount is read-only. Switch to a copy-on-start pattern:
-
-```yaml
-      initContainers:
-        - name: seed-config
-          image: busybox:1.36
-          command: ["sh", "-c", "cp -n /src/config.txt /musicbot/config.txt"]
-          volumeMounts:
-            - {name: config-txt, mountPath: /src, readOnly: true}
-            - {name: config, mountPath: /musicbot}
-```
-
-with the secret mounted at `/src` instead of over `/musicbot/config.txt`. Note
-the trade-off: `cp -n` means the Secret then seeds the file only once and later
-Secret edits are ignored until the pod is restarted (the current subPath mount
-is snapshotted at pod start).
-
-**Why the health endpoint exists.** jmusicbot exposes no
-port and no HTTP listener of its own, so after the k3s migration the Uptime Kuma
-"Discord Music Bot" monitor (which polled `/var/run/docker.sock`) had nothing to
-check. The patched image runs a JDK-built-in `com.sun.net.httpserver.HttpServer`
-— no new Maven dependency; the image's jlink runtime gains the `jdk.httpserver`
-module (see the Dockerfile) — on port **9091** inside the JVM:
-
-| Route | Response |
-|-------|----------|
-| `GET /health` (alias `/healthz`) | `200 {"status":"ok"}` once logged into Discord, else `503 {"status":"starting"}` |
-| `GET /live` | `200 {"status":"alive"}` whenever the JVM is alive |
-
-The ready signal is tied to the bot's real lifecycle: the server starts in
-`JMusicBot.startBot()` before login, and the flag flips in
-`StartupLifecycleListener.onReady()` when the Discord `ReadyEvent` fires.
-
-**Why readiness probes `/health` but liveness probes `/live`.** The readiness
-probe must fail while the bot is starting or cannot log in — that is the state
-Uptime Kuma should report as down, and it keeps endpoints (and traffic) off a
-half-alive pod. Liveness deliberately does *not* hit `/health`: a Discord auth
-or connectivity failure would then make the kubelet restart the pod in a loop,
-but JMusicBot already retries its own login. Liveness only needs to catch a
-wedged/dead process, which `/live` does. This replaces the earlier "no liveness
-probe" reasoning — the original reason was simply that there was no endpoint or
-socket to target, not a principled choice.
-
-The endpoint is wired into the rebuild pipeline exactly like the voice-chat fix:
-`scripts/patches/jmusicbot-health-endpoint.patch`, gate
-`HEALTH_ENDPOINT_RELEASED` in `scripts/auto-update.sh`, image suffix `-health1`
-(see section E). It is exposed in-cluster via the `jmusicbot-health` ClusterIP
-Service, which is what Uptime Kuma and the probes target.
-
-**Why `Recreate` on a stateless-looking notifier.** Its PVC is RWO and holds the
-"last announced release" marker. Two overlapping pods during a rolling update
-would both read the stale marker and double-post to Discord.
+**Why `Recreate`.** The PVCs are RWO and JMusicBot assumes a single writer for
+its state files. `Recreate` makes the old pod terminate before the new one
+mounts.

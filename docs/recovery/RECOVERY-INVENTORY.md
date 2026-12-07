@@ -20,7 +20,7 @@
 |---|---|---|---|
 | `auth` PostgreSQL | `data-auth-postgresql-0`, 10Gi local-path | Authentik and dashboard unavailable with tower | Restore dump into isolated Postgres and verify Authentik startup |
 | `cartwise` PostgreSQL | `cartwise-pgdata`, 2Gi local-path | Local state; explicitly out of scope for this active-active project | Preserve the existing deployment; do not add Cartwise placement, promotion, or failover work to this project |
-| `jmusicbot` | `jmusicbot-config`, R2 file sync | Mutable mirror, no generation/freshness gate | Restore a retained generation and verify token/config integrity |
+| `jmusicbot` | `jmusicbot-config`, 1Gi local-path plus host backup | Single-site; local-only state | Restore the host `config.txt` onto a fresh PVC and verify the bot starts |
 | `jmusicbot` notifier | `jmusicbot-notifier-data`, 256Mi local-path | Local-only notifier state | Determine whether state matters; restore if required |
 | Minecraft | `minecraft-world`, 10Gi local-path plus host backup | Archive is now copied offsite, but isolated startup restore is not yet rehearsed | Restore world, plugins, config, and version metadata elsewhere |
 | Observability | Grafana 2Gi, Loki 20Gi, Prometheus 20Gi local-path | Local dashboards/history tied to tower | Self-hosted only (Grafana Cloud is no longer used); document acceptable local loss |
@@ -66,8 +66,8 @@ confirmed retained objects in every required recovery prefix: the newest
 PostgreSQL dump was `authentik-20260909T073001Z.dump.gz`, Operations was
 `operations-20260909T074501Z.db.gz`, Minecraft was
 `world-backup-20260909-090102.tar.gz`, Minecraft configuration was
-`minecraft-config-20260910-012516.tar.gz`, and the JMusicBot state prefix
-contained `serversettings.json` updated 2026-09-08. This verifies object
+`minecraft-config-20260910-012516.tar.gz`. (JMusicBot no longer uses R2; its
+state moved to a local-path PVC in 2026-12.) This verifies object
 presence and current retention visibility, but it is not the independent R2
 freshness-monitor gate because the credential is still a workload credential.
 
@@ -160,8 +160,7 @@ Tailscale overlay.
 
 On 2026-09-10 Oracle was converted from a home-cluster agent into an
 independent single-server k3s site. JMusicBot's Oracle standby was retired on
-2026-10-11: JMusicBot runs only on minecraftmachine, with state restored from
-and synced to R2. An isolated R2 restore Job
-recovered the two retained state files without starting a second writer.
-Ownership handoff, duplicate-session protection, egress/audio behavior, and
-return-home evidence remain open in homelab Issue #262.
+2026-10-11, and in 2026-12 its R2 restore/sync was retired too: JMusicBot runs
+only on minecraftmachine using the vanilla upstream image, with state on the
+`jmusicbot-config` local-path PVC and a host backup. There is no second writer,
+witness lease, or R2 recovery path.

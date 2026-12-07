@@ -29,15 +29,16 @@ readiness. **Do not design this from zero. Copy the proven one.**
 **1.2 The object store should be Cloudflare R2, not Oracle Object Storage.**
 R2 bucket `pantry-bot-backups`, endpoint
 `https://0d22ee71e5473142b1678cb7005f80f8.r2.cloudflarestorage.com`, is already the
-fleet's recovery store for Authentik, Operations, Minecraft, Minecraft config and
-JMusicBot state. `FREE-TIER-CAPACITY-BASELINE.md` records the R2 free tier as
+fleet's recovery store for Authentik, Operations, Minecraft, and Minecraft
+config. `FREE-TIER-CAPACITY-BASELINE.md` records the R2 free tier as
 10 GB-month, 1M Class A ops, 10M Class B ops, **free egress**. See §6 for the
 reasoning against OCI Object Storage, and §7 for the condition that must be met
 first.
 
 **1.3 "The only backup credential is pantry-bot-litestream" is incomplete.**
-`jmusicbot-r2` in the `jmusicbot` namespace holds a copy of the same R2
-credentials. Separately, `observability/external-monitor/README.md` specifies a
+JMusicBot's `jmusicbot-r2` credential was removed in 2026-12 when its state
+moved to a local-path PVC, so it no longer consumes R2. Separately,
+`observability/external-monitor/README.md` specifies a
 *read-only* monitor credential (`MONITOR_R2_ACCESS_KEY_ID` /
 `MONITOR_R2_SECRET_ACCESS_KEY`) that has never been issued — that missing
 credential is the single blocking prerequisite for §5.
@@ -369,7 +370,7 @@ So R2 accumulates, every day, forever:
 |---|---|---|
 | `recovery/minecraft/` | ~602.7 MiB | `RECOVERY-INVENTORY.md` (2026-09-09 archive) |
 | `recovery/auth-postgresql/` | ~47 MB | `RECOVERY-INVENTORY.md` (2026-09-20 run) |
-| `recovery/minecraft-config/`, `recovery/operations/`, `jmusicbot/` | small | — |
+| `recovery/minecraft-config/`, `recovery/operations/` | small | — |
 
 That is **~650 MB/day**. Uploads have been running since at least 2026-09-09. By
 2026-09-24 that is roughly **9–10 GB — at or over the entire 10 GB free

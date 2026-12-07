@@ -10,7 +10,7 @@ secrets, SQLite databases, world data, or kubeconfigs into Git.
 | Service | Source of truth | Runtime | Safe access and maintenance |
 |---|---|---|---|
 | PantryBot | [ChayzX/pantry-bot](https://github.com/ChayzX/pantry-bot), local checkout `/home/chase/Downloads/pantry-bot`; k8s manifests in `pantry-bot/` | `pantry-bot` namespace on the Oracle node only (single-site since 2026-09-25; no home, Canada or GCP runtime, standby or failover); Cloudflare Tunnel routes OAuth/overlay traffic | Merging to the PantryBot repo's `main` builds, applies, restarts, and verifies automatically (see `DEPLOYING.md`'s trigger matrix) — a merge is the deploy approval, not a separate manual click. Secrets are documented in `pantry-bot/SECRETS.md`. Do not merge to `main` casually. |
-| JMusicBot | Published amd64 GHCR image from `.github/workflows/jmusicbot-deploy.yml`; deployment manifests in `jmusicbot/` | `jmusicbot` namespace; immutable GHCR image, R2-backed `emptyDir` state | Use the GitHub Actions workflow. Runs only on minecraftmachine; preserve `Recreate` and the immutable image reference. Do not resurrect the retired local updater or PVC-based state path. |
+| JMusicBot | Vanilla upstream `ghcr.io/arif-banai/musicbot`; manifests and auto-updater in `jmusicbot/` | `jmusicbot` namespace; `jmusicbot-config` + `jmusicbot-media` PVCs | Runs only on minecraftmachine. The `jmusicbot-autoupdate` CronJob tracks upstream releases; do not reintroduce custom images, patches, R2 sync, health probes, or a second updater. |
 | Minecraft | `minecraft/` in this repo; Paper image build and updater in `minecraft/Dockerfile` and `scripts/minecraft-auto-update.sh` | `minecraft` namespace; `minecraft-world` PVC; RCON is ClusterIP-only | Use `minecraft/MIGRATION.md`, `minecraft/secrets.md`, and `minecraft/BEDROCK.md`. Back up before upgrades. Keep Recreate strategy, RCON preStop shutdown, 120-second grace period, and 8 GiB memory limit. Never edit the world PVC directly while the pod is running. |
 | Opsbot | `opsbot/bot/` in this repo; image published to GHCR | `opsbot` namespace; Discord outbound gateway only | Merging changes under `opsbot/bot/**` builds, applies, restarts, and verifies automatically — no second click, merge is approval. RBAC is in `opsbot/20-rbac.yaml`; secrets are in `opsbot/SECRETS.md`. Use `/pods`, `/deploy`, `/mc`, and `/bug` through Discord for supported operations. |
 | Grafana | Dashboards in `dashboards/`; manifests/provisioning in `observability/` | `observability` namespace, Service port 3002, external hostname `grafana.greeniespantry.uk` | Self-hosted (Grafana Cloud is no longer used). Deploy dashboard/config changes by manually dispatching `grafana-deploy.yml`, which applies the ConfigMaps and Deployment, restarts, and verifies Grafana; a push to `main` does not deploy it. Datasource and alert provisioning are in `observability/grafana-provisioning.yaml`; credentials are in `observability/SECRETS.md`. |
@@ -52,12 +52,13 @@ secrets, SQLite databases, world data, or kubeconfigs into Git.
 
 ### JMusicBot (`/home/chase/docker/jmusicbot` plus this repo)
 
-- `jmusicbot/40-deployment-jmusicbot.yaml` — Java bot Deployment, image,
-  probes, mounts, and resource limits.
+- `jmusicbot/40-deployment-jmusicbot.yaml` — vanilla upstream bot Deployment
+  (image, yt-dlp init container, mounts, resource limits).
 - `jmusicbot/50-deployment-release-notifier.yaml` — release notifier.
-- `jmusicbot/20-configmap.yaml` and `jmusicbot/30-pvcs.yaml` — non-secret
-  configuration and persistent state declarations.
-- `scripts/auto-update.sh` — host build/import/rollout/rollback updater.
+- `jmusicbot/20-configmap.yaml` and `jmusicbot/30-pvcs.yaml` — notifier
+  configuration and the `jmusicbot-config`/`jmusicbot-media` PVCs.
+- `jmusicbot/60-autoupdate.yaml` — in-cluster CronJob that tracks upstream
+  releases.
 - `scripts/minecraft_exporter.py`, `scripts/README.md` — host metrics and
   operational runbook. The Java application source remains in the host
   checkout; this repository owns the k3s wrapper and deployment contract.

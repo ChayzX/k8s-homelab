@@ -7,9 +7,8 @@ resource to one site at a time.
 
 **Current consumers** (all separate from PantryBot):
 
-- **opsbot** and **JMusicBot**: their Deployments hold a resource-scoped
-  lease before connecting to Discord (`opsbot-witness`, `jmusicbot-witness`
-  Secrets).
+- **opsbot**: its Deployment holds a resource-scoped lease before connecting
+  to Discord (`opsbot-witness` Secret). JMusicBot no longer uses the witness.
 - **Authentik PostgreSQL** standby design:
   `authentik_oracle_promoter.py`, and the `fence-authentik-*.sh` scripts.
 

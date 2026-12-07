@@ -1,97 +1,51 @@
 # Secrets — `jmusicbot` namespace
 
-No secret values live in this repo. Every Secret below is created imperatively
-by the operator, on the node, before the Deployments are applied.
+No secret values live in this repo. Only **one** imperative Secret remains.
 
-Run these **after** `00-namespace.yaml` and **before**
-`40-deployment-jmusicbot.yaml` / `50-deployment-release-notifier.yaml`.
-A Deployment whose Secret does not exist yet will sit in
-`CreateContainerConfigError` until it does — that is recoverable, not fatal.
+## `jmusicbot-notifier-secrets` — Discord webhook for the release notifier
 
----
-
-## 1. `jmusicbot-config-txt` — the whole JMusicBot config file
-
-JMusicBot has no environment-variable configuration path. Everything, including
-the Discord bot token, lives in a single flat `config.txt` (HOCON). Splitting
-the token out would mean templating the file at runtime, which needs an
-initContainer and a second source of truth for every other setting.
-
-The clean answer for a flat config file is: **the whole file is the secret.**
-
-```bash
-kubectl -n jmusicbot create secret generic jmusicbot-config-txt \
-  --from-file=config.txt=/home/chase/docker/jmusicbot/config.txt
-```
-
-The Secret key must be exactly `config.txt` — the Deployment mounts it with
-`subPath: config.txt` onto `/musicbot/config.txt`.
-
-Verify the key name and size without printing the token:
-
-```bash
-kubectl -n jmusicbot get secret jmusicbot-config-txt \
-  -o jsonpath='{range .data.*}{@}{"\n"}{end}' | wc -c   # non-zero
-kubectl -n jmusicbot get secret jmusicbot-config-txt -o jsonpath='{.data}' | grep -o 'config.txt'
-```
-
-### Updating it later
-
-```bash
-kubectl -n jmusicbot create secret generic jmusicbot-config-txt \
-  --from-file=config.txt=/path/to/new/config.txt \
-  --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n jmusicbot rollout restart deployment/jmusicbot
-```
-
-The `rollout restart` is **required**, not optional: `subPath` volume mounts are
-snapshotted at pod start and never receive Secret updates.
-
-### Honest limitation
-
-This is config-delivery hygiene, not true secrets hygiene. The token is:
-
-- in `/home/chase/docker/jmusicbot/config.txt` on disk (source of truth),
-- base64-encoded (not encrypted) in etcd, unless you enable encryption-at-rest,
-- readable as plaintext inside the pod at `/musicbot/config.txt`,
-- readable by anyone with `get secrets` in this namespace.
-
-It is materially better than a bind mount only in that it is no longer coupled
-to a host path and is not in git. Do not describe it as more than that.
-
----
-
-## 2. `jmusicbot-notifier-secrets` — Discord webhook for the release notifier
-
-Currently supplied by `/home/chase/docker/jmusicbot/.env`, whose only key is
+Supplied from `/home/chase/docker/jmusicbot/.env`, whose only key is
 `DISCORD_RELEASE_WEBHOOK_URL`.
-
-```bash
-kubectl -n jmusicbot create secret generic jmusicbot-notifier-secrets \
-  --from-literal=DISCORD_RELEASE_WEBHOOK_URL='https://discord.com/api/webhooks/REPLACE/ME'
-```
-
-Or, to avoid the value ever touching your shell history, source it from the
-existing `.env` (this file contains exactly that one key):
 
 ```bash
 kubectl -n jmusicbot create secret generic jmusicbot-notifier-secrets \
   --from-env-file=/home/chase/docker/jmusicbot/.env
 ```
 
-A Discord webhook URL is a bearer credential — anyone holding it can post to
-that channel as the webhook. Treat it like a token.
+A Discord webhook URL is a bearer credential — treat it like a token. The
+notifier fails loudly if this Secret is absent (the reference is not
+`optional`).
 
----
+## Removed with the vanilla migration (2026-12)
 
-## 3. Image pull secret — **not required in this namespace**
+These objects are no longer part of the design and were deleted from the
+cluster:
 
-`ghcr.io/chayzx/jmusicbot-release-notifier` is a public GHCR package (verified:
-anonymous manifest fetch returns HTTP 200). `jmusicbot-custom:yts1182` is
-locally built and side-loaded, never pulled.
+| Removed | Why |
+|---|---|
+| `jmusicbot-config-txt` | `config.txt` now lives on the `jmusicbot-config` PVC, not a read-only Secret mount. |
+| `jmusicbot-r2` | R2 restore/sync was retired; state is on local-path PVCs. |
+| `jmusicbot-witness` | Active-active/Oracle standby was retired; the bot is single-site. |
+| `jmusicbot-sa` | The bot needs no ServiceAccount; its pod sets `automountServiceAccountToken: false`. |
 
-If the notifier package is ever made private, GHCR starts returning 403 on
-anonymous pulls and the pod goes `ImagePullBackOff`. Fix:
+## Where the bot token lives now
+
+`config.txt` contains the Discord bot token. It is:
+
+- on the `jmusicbot-config` PVC at `/musicbot/config.txt` (mode 600);
+- backed up on the node at `/home/chase/docker/jmusicbot/config.txt`;
+- readable by anyone with pod `exec` or PVC access in the `jmusicbot`
+  namespace.
+
+Do not commit it, paste it into an issue, or store it in a ConfigMap. To rotate
+the token, edit the host file, copy it onto the PVC (or edit it in-pod), and
+restart the Deployment.
+
+## Optional: GHCR pull secret
+
+`ghcr.io/arif-banai/musicbot` and
+`ghcr.io/chayzx/jmusicbot-release-notifier` are public. If either is made
+private, create a pull secret in this namespace:
 
 ```bash
 kubectl -n jmusicbot create secret docker-registry ghcr-pull-secret \
@@ -100,53 +54,15 @@ kubectl -n jmusicbot create secret docker-registry ghcr-pull-secret \
   --docker-password='<GITHUB_PAT_WITH_read:packages>'
 ```
 
-then add to the notifier pod spec:
+and add `imagePullSecrets: [{name: ghcr-pull-secret}]` to the affected pod
+spec. Secrets are namespaced; the one in `pantry-bot` does not apply here.
 
-```yaml
-      imagePullSecrets:
-        - name: ghcr-pull-secret
-```
-
-Secrets are namespaced — the `ghcr-pull-secret` created in `pantry-bot` does
-**not** apply here and must be created separately.
-
----
-
-## 3b. `gitlab-registry-pull` — image pull secret for the GitLab CI pilot
-
-The GitLab CI pilot (`chayzx/jmusicbot-deploy`, [ChayzX/jmusicbot-deploy#3](https://github.com/ChayzX/jmusicbot-deploy/issues/3))
-builds and hosts `jmusicbot` images on GitLab's private container registry
-(`registry.gitlab.com`). Since the GitLab group is private, k3s needs a pull
-credential to fetch from it. This is separate from and in addition to
-section 3 above (the GHCR fallback), and is attached to `jmusicbot-sa` via
-`imagePullSecrets` in `10-serviceaccounts.yaml`.
+## Checklist
 
 ```bash
-kubectl -n jmusicbot create secret docker-registry gitlab-registry-pull \
-  --docker-server=registry.gitlab.com \
-  --docker-username=k3s-jmusicbot-pull \
-  --docker-password='<DEPLOY_TOKEN>' \
-  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n jmusicbot get secret jmusicbot-notifier-secrets
+kubectl -n jmusicbot get pvc
 ```
 
-`<DEPLOY_TOKEN>` is a GitLab Deploy Token scoped to `read_registry` only on
-`chayzx/jmusicbot-deploy` — it cannot push, cannot read other projects, and
-cannot authenticate to the GitLab API generally. It is revoked at GitLab
-**chayzx/jmusicbot-deploy → Settings → Repository → Deploy tokens →
-`k3s-jmusicbot-pull`**.
-
-If the `chayzx` GitLab group ever becomes public, this Secret and the
-`imagePullSecrets` reference on `jmusicbot-sa` should be deleted — a pull
-credential is no longer needed once anonymous pulls work, and an unused
-credential left in place is just standing risk.
-
----
-
-## Checklist before applying the Deployments
-
-```bash
-kubectl -n jmusicbot get secret jmusicbot-config-txt jmusicbot-notifier-secrets
-```
-
-Both must exist. Neither should ever be committed, exported to a file in this
-repo, or included in a `kubectl get -o yaml` paste.
+There is no config Secret to check; verify `/musicbot/config.txt` on the PVC
+instead (see `README.md`).

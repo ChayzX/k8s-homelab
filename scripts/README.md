@@ -6,7 +6,6 @@ serial cutover.
 
 | New file | Replaces | Runs |
 |---|---|---|
-| `auto-update.sh` | retained for manual/local-build reference only | **retired from cron 2026-09-09**; JMusicBot releases now use the published GitHub Actions workflow |
 | `minecraft_backup.py` | `~/docker/observability/monitoring/minecraft-exporter/minecraft_backup.py` | `minecraft-backup.timer` (user), daily 04:00 |
 | `minecraft_exporter.py` | `~/docker/observability/monitoring/minecraft-exporter/minecraft_exporter.py` | `minecraft-exporter.service` (user), always on |
 
@@ -61,127 +60,17 @@ hostname, when distinguishing the home and Oracle hosts.
 
 ---
 
-## 1. `auto-update.sh`
+## 1. JMusicBot updater — removed
 
-> **Retired production path (2026-09-09).** This section is historical
-> reference only. Its cron entry was removed and it must not be used as the
-> JMusicBot deployment authority. Production releases now come from
-> `.github/workflows/jmusicbot-deploy.yml`, which publishes the patched
-> multi-arch image to GHCR and verifies the rollout. Keep this script only for
-> manual recovery/reference until its local-build implementation is removed.
+`scripts/auto-update.sh` was deleted with the 2026-12 move to the vanilla
+upstream image. JMusicBot updates itself in-cluster: the
+`jmusicbot-autoupdate` CronJob in `jmusicbot/60-autoupdate.yaml` polls the
+latest `arif-banai/MusicBot` GitHub release every 10 minutes and moves the
+Deployment to that release's immutable image tag. There is no local build,
+side-load, manifest rewrite, or host cron entry to maintain.
 
-Same three-branch logic as before (upstream-fixed → revert; new release →
-rebuild; nothing new → exit). Only the deploy step changed.
-
-**What changed**
-
-- **`docker build` stays.** That is the reason native `docker-ce` is retained
-  after the migration. No registry is introduced for a single-node homelab.
-- **Image side-load.** k3s's containerd cannot see docker's image store, so
-  after the build:
-  `docker save <tag> | sudo k3s ctr images import -`.
-  `ctr` normalises the bare name to `docker.io/library/jmusicbot-custom:<tag>`,
-  which is exactly what the kubelet resolves `image: jmusicbot-custom:<tag>` to,
-  so the reference matches with no manifest gymnastics.
-- **Deploy is `kubectl set image`, never `kubectl rollout restart`.** Each run
-  builds a uniquely tagged image, so the pod spec's image *reference* must
-  change for a new ReplicaSet to appear. `rollout restart` would redeploy the
-  *old* tag and report success — a silent no-op dressed up as a successful
-  update, which is the worst available failure mode here.
-- **Manifest is rewritten** at `/home/chase/k8s-homelab/jmusicbot/jmusicbot.yaml`
-  (same `sed` on the image line the compose file used to get), so git remains
-  the record of what is deployed and a later `kubectl apply -f` cannot silently
-  roll the bot backwards. The rewrite is now *verified* (`grep` after `sed`) —
-  the compose version trusted it blindly, which mattered less because compose
-  was also the deploy mechanism.
-- **Rollout is verified** with `kubectl rollout status --timeout=300s`. On
-  failure: `kubectl rollout undo`, restore the manifest from a backup, **do not
-  write the state file** (so the next run retries rather than concluding it
-  succeeded), and Discord-notify with the exact `kubectl logs --previous`
-  command to run.
-- **Pruning now covers both image stores.** Every build leaves a copy in
-  containerd as well as docker; on a daily cron, unpruned, that fills
-  `/dev/sda2` within months.
-- **Local git commit** of just the manifest path (never pushes; disable with
-  `AUTO_COMMIT_MANIFEST=0`).
-- **Explicit `PATH` and `KUBECONFIG`.** cron provides neither; `kubectl` and
-  `k3s` live in `/usr/local/bin`, and k3s is installed with
-  `--write-kubeconfig-mode 644` so `/etc/rancher/k3s/k3s.yaml` is readable.
-
-**Historical local-updater design — do not execute.**
-
-The former Watchtower/Keel and local-build path is retained below only as
-provenance for why this file exists. Watchtower and Keel are retired, the
-JMusicBot updater is no longer a production authority, and no Keel annotations
-or local auto-deploy path should be restored. Production releases use the
-published GHCR image and `.github/workflows/jmusicbot-deploy.yml`, with a
-serialized rollout and rollback gate.
-
-### Required: scoped sudoers entry for `k3s ctr`
-
-The script runs from the *user* crontab, so `sudo` must not prompt. Add a
-dedicated file — **not** blanket `NOPASSWD: ALL`:
-
-```
-sudo visudo -f /etc/sudoers.d/jmusicbot-k3s-ctr
-```
-```
-chase ALL=(root) NOPASSWD: /usr/local/bin/k3s ctr images *
-```
-(mode `0440`, `root:root` — `visudo -f` handles that.)
-
-Scoped to `ctr images`, which covers `ls` / `import` / `rm` (everything the
-script uses) while withholding `ctr run` / `ctr task`, which would be trivially
-root-equivalent. Stated honestly: this still grants the ability to plant an
-arbitrary image into containerd, which is a real privilege — just a far smaller
-one than full sudo.
-
-Two gotchas:
-- `sudo` resolves the command against `secure_path`, so the sudoers line must
-  name the **absolute** path to the `k3s` binary. The script warns if `k3s`
-  resolves anywhere other than `/usr/local/bin/k3s`.
-- The `import` command must stay in the form `k3s ctr images import -` (no flags
-  between `ctr` and `images`), or the wildcard stops matching. This is also the
-  form Rancher documents for air-gapped installs, and it lands in the `k8s.io`
-  containerd namespace, which is the one the kubelet reads.
-
-The script **preflights this before building** (`sudo -n k3s ctr images ls -q`)
-and aborts with the exact `visudo` line in both the log and the Discord message.
-Failing after a multi-minute maven build would be a waste.
-
-### Manifest requirements (for whoever writes `jmusicbot/jmusicbot.yaml`)
-
-- Container named `jmusicbot` (override with `JMUSICBOT_CONTAINER`).
-- `image: jmusicbot-custom:<tag>` on one line — the `sed` anchors on
-  `image: jmusicbot-custom:`.
-- The `# BEGIN CUSTOM-BUILD-NOTE` / `# END CUSTOM-BUILD-NOTE` comment block
-  carried over from the compose file, at 6-space indent (container level). The
-  revert path replaces that block wholesale.
-- **Do not set `imagePullPolicy: Always`.** The tag exists only in containerd;
-  `Always` guarantees `ErrImagePull` on every rollout. Unique non-`:latest` tags
-  already default to `IfNotPresent`, so simply omit it. The script warns if it
-  finds `Always`.
-
-### Cron change
-
-```cron
-# old
-# Retired: the local JMusicBot updater must not compete with the GHCR/GitHub
-# Actions deployment authority.
-# new
-# Retired 2026-09-09; see the deployment authority note above.
-```
-
-The self-uninstall greps for `auto-update.sh`, so it still finds the line after
-the path change.
-
-The build tree, `.env` (webhook URL) and `.last-built-tag` deliberately **stay**
-at `/home/chase/docker/jmusicbot/custom-build/`. They are a build context, not
-Kubernetes objects, and keeping the state file in place means the first
-post-cutover run does not do a pointless rebuild of an image that already
-exists. All paths are env-overridable (`JMUSICBOT_DIR`, `JMUSICBOT_MANIFEST`,
-`JMUSICBOT_NAMESPACE`, `JMUSICBOT_DEPLOYMENT`, `JMUSICBOT_CONTAINER`,
-`JMUSICBOT_ROLLOUT_TIMEOUT`).
+The historical local-build design is in git history and is intentionally not
+carried forward.
 
 ---
 
@@ -413,8 +302,6 @@ them.
 | PVC holds the whole server dir, worlds at `<pvc>/world` etc. | `MINECRAFT_WORLD_DIR` (pins the path) | backup, exporter |
 | ClusterIP Service `minecraft-rcon` exposing 25575 | `MINECRAFT_RCON_SERVICE`, `MINECRAFT_RCON_PORT`, `MINECRAFT_RCON_HOST` | backup, exporter |
 | Pods carry label `app=minecraft` | — (cosmetic; only the alert's pod-state hint) | exporter |
-| Deployment `jmusicbot` / container `jmusicbot` in ns `jmusicbot` | `JMUSICBOT_DEPLOYMENT`, `JMUSICBOT_CONTAINER`, `JMUSICBOT_NAMESPACE` | auto-update |
-| Manifest at `k8s-homelab/jmusicbot/jmusicbot.yaml` with a single-line `image: jmusicbot-custom:...` and the `CUSTOM-BUILD-NOTE` block | `JMUSICBOT_MANIFEST` | auto-update |
 | `k3s` at `/usr/local/bin/k3s`, kubeconfig at `/etc/rancher/k3s/k3s.yaml` mode 644 | `KUBECONFIG` | all three |
 
 Where the assumption is most likely to be wrong (the RCON Service name), both
