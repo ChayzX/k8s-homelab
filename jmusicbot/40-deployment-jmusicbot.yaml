@@ -59,9 +59,12 @@ spec:
           image: alpine:3.20
           imagePullPolicy: IfNotPresent
           securityContext:
-            # apk writes outside the volume; the pod default is uid 10001.
-            runAsUser: 0
-            runAsGroup: 0
+            # BusyBox wget/unzip ship in Alpine, so no apk/root and no writes
+            # outside the tools emptyDir: the root filesystem can stay read-only.
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources:
             requests:
               cpu: 50m
@@ -74,19 +77,17 @@ spec:
             - -c
             - |
               set -u
-              apk add --no-cache curl unzip >/dev/null 2>&1 || { echo "apk failed; skipping yt-dlp tools"; exit 0; }
               tmp=/opt/tools/.tmp
               mkdir -p "$tmp"
-              curl -fL --retry 3 --connect-timeout 10 -o "$tmp/yt-dlp" \
+              wget -q -T 30 -t 3 -O "$tmp/yt-dlp" \
                 https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux || { echo "yt-dlp download failed"; exit 0; }
-              curl -fL --retry 3 --connect-timeout 10 -o "$tmp/deno.zip" \
+              wget -q -T 30 -t 3 -O "$tmp/deno.zip" \
                 https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip || { echo "deno download failed"; exit 0; }
               unzip -oq "$tmp/deno.zip" -d "$tmp" || { echo "deno unzip failed"; exit 0; }
               cp "$tmp/yt-dlp" /opt/tools/yt-dlp
               cp "$tmp/deno" /opt/tools/deno
               chmod 0755 /opt/tools/yt-dlp /opt/tools/deno
               rm -rf "$tmp"
-              chown -R 10001:10001 /opt/tools
               echo "yt-dlp + deno installed"
           volumeMounts:
             - name: tools
@@ -113,6 +114,7 @@ spec:
               memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           volumeMounts:
@@ -123,6 +125,8 @@ spec:
               readOnly: true
             - name: media
               mountPath: /ytdlp-library
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -133,3 +137,6 @@ spec:
         - name: tools
           emptyDir:
             sizeLimit: 512Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
